@@ -2,6 +2,8 @@
 
 [![Build](https://github.com/Applet-LLC/OpenInputBridge-MCP/actions/workflows/build.yml/badge.svg)](https://github.com/Applet-LLC/OpenInputBridge-MCP/actions/workflows/build.yml)
 
+[![Applet-LLC/OpenInputBridge-MCP MCP server](https://glama.ai/mcp/servers/Applet-LLC/OpenInputBridge-MCP/badges/score.svg)](https://glama.ai/mcp/servers/Applet-LLC/OpenInputBridge-MCP)
+
 **[OpenInputBridge](https://github.com/Applet-LLC/OpenInputBridge)(Interception互換のカーネルレベル キーボード/マウス入力ドライバ)を、MCP (Model Context Protocol) 経由のツールとして公開するサーバーです。**
 
 GUI/ネイティブアプリのテスト自動化における `SendInput()` / UI Automation / 座標ベース自動化ツールの代替・上位互換として、AIエージェント(Claude Codeなど)やテストコードから、カーネルレベルの合成キーボード/マウス入力を送信できます。
@@ -179,6 +181,13 @@ flowchart TB
 - **前面のウィンドウ**に注入されます。試験用の窓が前面にあることを、注入の直前に確かめます。
 - **スロットとデバイスの対応**: `list_devices` でスロットを確かめます。再起動のあとは、番号が変わっていることがあります。
 - 注入が「何も出ない」ときは、まず `get_driver_status` を呼びます。OibCtl(OpenInputBridge 1.03〜)で制御デバイスを隠していると、`control device not found` になります(`OibCtl show` で戻します)。
+
+## Glamaで試す
+
+[Glamaの掲載ページ](https://glama.ai/mcp/servers/Applet-LLC/OpenInputBridge-MCP)で、次のことができます。
+
+- ツールの一覧と、品質スコアを見る
+- [MCP Inspector](https://glama.ai/mcp/inspector)で、サーバーをオンラインで試す(ただし、このサーバーはWindowsのドライバ(OpenInputBridge)を必要とするので、ドライバの入っていない環境では、`get_driver_status`が「見つからない」と返します)
 
 ## 前提条件
 
