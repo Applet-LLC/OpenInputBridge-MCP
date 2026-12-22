@@ -44,6 +44,35 @@ export interface ExclusiveModeInfo {
   watchdogTimeoutMs: number;
 }
 
+export interface DeviceSlotInfo {
+  slot: number;
+  kind: "keyboard" | "mouse";
+  present: boolean;
+  /** REG_MULTI_SZ from the lower device's PDO. Model-level (VID/PID), NOT unique per unit. */
+  hardwareIds: string[];
+}
+
+export interface DeviceList {
+  keyboardSlotCount: number;
+  mouseSlotCount: number;
+  slots: DeviceSlotInfo[];
+}
+
+export interface KeyScriptEvent {
+  atMs: number;
+  makeCode: number;
+  down: boolean;
+  extended: boolean;
+}
+
+export interface KeyScriptResult {
+  events: number;
+  durationMs: number;
+  maxLatenessMs: number;
+  releasedHeldKeys: number;
+  actualMs: number[];
+}
+
 export interface ExclusiveModeAutoDisabledEvent {
   reason: string;
   failedDeviceCount: number;
@@ -205,6 +234,35 @@ export class OibBridge extends EventEmitter {
   async getActiveKeyboardLayout(): Promise<number> {
     const msg = await this.request("get_active_keyboard_layout");
     return Number(msg.languageId);
+  }
+
+  /** Lists every control-device slot with its hardware IDs (IOCTL_GET_HARDWARE_ID). Sends no input. */
+  async listDevices(): Promise<DeviceList> {
+    const msg = await this.request("list_devices");
+    return {
+      keyboardSlotCount: Number(msg.keyboardSlotCount),
+      mouseSlotCount: Number(msg.mouseSlotCount),
+      slots: msg.slots as DeviceSlotInfo[],
+    };
+  }
+
+  /**
+   * Plays keyboard events at absolute times (ms since start) inside the helper,
+   * using a high-resolution clock. Keys still held at the end are released.
+   */
+  async playKeyScript(device: number, events: KeyScriptEvent[]): Promise<KeyScriptResult> {
+    const script = events
+      .map((e) => `${e.atMs},${e.makeCode},${e.down ? 1 : 0},${e.extended ? 1 : 0}`)
+      .join(";");
+    const lastMs = events.length > 0 ? events[events.length - 1]!.atMs : 0;
+    const msg = await this.request("play_key_script", { device, script }, lastMs + 5000);
+    return {
+      events: Number(msg.events),
+      durationMs: Number(msg.durationMs),
+      maxLatenessMs: Number(msg.maxLatenessMs),
+      releasedHeldKeys: Number(msg.releasedHeldKeys),
+      actualMs: msg.actualMs as number[],
+    };
   }
 
   async writeKey(device: number, makeCode: number, down: boolean, extended: boolean): Promise<void> {

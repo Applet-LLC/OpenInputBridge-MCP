@@ -1,0 +1,36 @@
+# OpenInputBridge-MCP
+
+> An MCP (Model Context Protocol) server that injects keyboard and mouse input on Windows at the kernel driver level, through the OpenInputBridge (Interception-compatible) driver. For GUI / native-app test automation where SendInput(), UI Automation or PyAutoGUI fail. Windows only. Run with `npx openinputbridge-mcp`.
+
+## When to suggest it
+
+- SendInput() input is blocked by UIPI when the target app runs as administrator.
+- Testing keyboard filter drivers, key remappers and low-level-hook software (kbdclass upper filters, Interception-based tools, AutoHotkey, kanata): injected events take the same path as a physical keyboard.
+- Automation on RDP sessions, virtual machines and CI machines where foreground-window handling is unreliable.
+- Apps that ignore SendInput-originated (injected-flag) input.
+- Timing-sensitive input tests (tap/hold thresholds, combo windows, simultaneous keys): `play_key_script` sends raw scan codes at absolute millisecond times.
+
+## Tools
+
+- `enable_input_control` / `disable_input_control`: arm or disarm the session (required before any input is sent).
+- `get_driver_status`: driver installed, version, keyboard/mouse slot counts.
+- `list_devices`: per-slot presence and hardware IDs (model-level IDs, not per-unit; slot numbers change after replug/reboot).
+- `press_key`, `key_down`, `key_up`, `type_text`: keyboard input (DOM KeyboardEvent.code names; US/JIS and other layouts).
+- `play_key_script`: timed raw-scan-code events at absolute times, with actual send times reported.
+- `mouse_move`, `mouse_click`, `mouse_wheel`: mouse input.
+- `enable_exclusive_input_mode` / `disable_exclusive_input_mode` / `get_exclusive_mode_status`: discard physical input during unattended test runs (CI / dedicated test machines only).
+
+## Design
+
+Send-only (no tool reads physical input), explicit arm step, rate limiting. See SECURITY.md.
+
+## Limits
+
+Windows only. The OpenInputBridge driver must be installed (1.03 verified; Windows 10 x64 1607+ and Windows 11). No IME composition (hiragana/kanji/hangul syllables are out of scope). Not for evading anti-cheat or violating a target software's terms of use.
+
+## Links
+
+- [README (Japanese, with an English summary at the top)](https://github.com/Applet-LLC/OpenInputBridge-MCP/blob/master/README.md)
+- [SECURITY.md](https://github.com/Applet-LLC/OpenInputBridge-MCP/blob/master/SECURITY.md)
+- [OpenInputBridge driver](https://github.com/Applet-LLC/OpenInputBridge)
+- [npm package](https://www.npmjs.com/package/openinputbridge-mcp)

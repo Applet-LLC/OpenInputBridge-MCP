@@ -194,6 +194,92 @@ export function registerTools(server: McpServer, bridge: OibBridge, safety: Safe
   );
 
   server.registerTool(
+    "list_devices",
+    {
+      title: "List input device slots",
+      description:
+        "Lists every OpenInputBridge slot (keyboard slots first, then mouse slots) with whether a physical device " +
+        "is attached and its hardware ID(s), e.g. 'ACPI\\LEN0071' (built-in keyboard) or 'HID\\VID_04F2&PID_0400' " +
+        "(USB). Use it to pick the right 'device' for press_key/play_key_script instead of guessing. Does not require " +
+        "enable_input_control (it sends no input). NOTE: the hardware ID identifies the MODEL (VID/PID), not the " +
+        "individual unit - two keyboards of the same model report identical IDs and can only be told apart by slot " +
+        "number. Slot numbers are assigned in connection order and can change after replugging, sleep/resume or a " +
+        "reboot, so call this again rather than reusing an old number.",
+      inputSchema: {},
+    },
+    async () => {
+      try {
+        return textResult(JSON.stringify(await bridge.listDevices()));
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "play_key_script",
+    {
+      title: "Play a timed key-event script",
+      description:
+        "Sends a sequence of raw keyboard events at ABSOLUTE times (ms from the start of the call), timed by a " +
+        "high-resolution clock inside the native helper - for testing timing-sensitive input handling (tap/hold " +
+        "thresholds, combo windows, simultaneous-key detection) that press_key's fixed 25ms hold and 30ms settle " +
+        "cannot express. Each event is either a DOM key name ('key') or a raw scan code ('makeCode', optionally " +
+        "'extended' for E0-prefixed keys). Events must be in non-decreasing atMs order. Keys still held when the " +
+        "script ends (or fails) are released automatically. The result reports the actual send times so you can " +
+        "judge timing accuracy. Requires enable_input_control; counts against the rate limit by event count. " +
+        "Hold-time arithmetic note: for key-repeat simulation send repeated 'down' events without 'up' in between " +
+        "(e.g. every 33ms after a 500ms initial delay).",
+      inputSchema: {
+        events: z
+          .array(
+            z
+              .object({
+                atMs: z.number().int().min(0).max(30000).describe("Time since script start, in ms."),
+                action: z.enum(["down", "up"]),
+                key: z.enum(KEY_NAMES).optional().describe("DOM key name (US QWERTY). Give this OR makeCode."),
+                makeCode: z.number().int().min(1).max(255).optional().describe("Raw PS/2 set-1 scan code (make code)."),
+                extended: z.boolean().optional().describe("E0 prefix; only with makeCode (implied by 'key')."),
+              })
+              .refine((e) => (e.key === undefined) !== (e.makeCode === undefined), {
+                message: "give exactly one of 'key' or 'makeCode'",
+              }),
+          )
+          .min(1)
+          .max(500),
+        device: KEYBOARD_DEVICE_SCHEMA,
+      },
+    },
+    async ({
+      events,
+      device,
+    }: {
+      events: { atMs: number; action: "down" | "up"; key?: KeyName; makeCode?: number; extended?: boolean }[];
+      device: number;
+    }) => {
+      try {
+        for (let i = 1; i < events.length; i++) {
+          if (events[i]!.atMs < events[i - 1]!.atMs) {
+            return textResult(`Event ${i}: atMs (${events[i]!.atMs}) is earlier than the previous event's (${events[i - 1]!.atMs}). Events must be in non-decreasing time order.`, true);
+          }
+        }
+        const resolved = events.map((e) => {
+          if (e.key !== undefined) {
+            const code = KEY_TABLE[e.key];
+            return { atMs: e.atMs, makeCode: code.makeCode, down: e.action === "down", extended: code.extended };
+          }
+          return { atMs: e.atMs, makeCode: e.makeCode!, down: e.action === "down", extended: e.extended ?? false };
+        });
+        safety.checkAndConsume(resolved.length);
+        const result = await bridge.playKeyScript(device, resolved);
+        return textResult(JSON.stringify(result));
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
     "press_key",
     {
       title: "Press a key (tap)",

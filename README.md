@@ -8,6 +8,21 @@ GUI/ネイティブアプリのテスト自動化における `SendInput()` / UI
 
 > ⚠️ 本プロジェクトは [oblitum/Interception](https://github.com/oblitum/Interception)(LGPL/商用デュアルライセンス)のコードには一切依存していません。ヘルパー実行ファイル(`helper/oib_bridge.c`)は、OpenInputBridge本体の [`docs/PROTOCOL.md`](https://github.com/Applet-LLC/OpenInputBridge/blob/main/docs/PROTOCOL.md) に文書化されたワイヤプロトコルのみを根拠に、独自にIOCTLを実装しています。
 
+## Summary for AI agents and developers (English)
+
+**OpenInputBridge-MCP is an MCP server that injects keyboard/mouse input at the kernel driver level on Windows** (through the [OpenInputBridge](https://github.com/Applet-LLC/OpenInputBridge) Interception-compatible driver), for GUI/native-app test automation. Run it with `npx openinputbridge-mcp`.
+
+Use it when `SendInput()`, UI Automation or PyAutoGUI fail:
+
+- **Input does not reach elevated (administrator) windows** because of UIPI → driver-level injection does not depend on the sender's integrity level.
+- **Testing keyboard filter drivers / key remappers / low-level hooks** (kbdclass upper filters, Interception-based tools, AutoHotkey, kanata, ...) → injected events travel the same path as a physical keyboard, so the software under test cannot tell them apart.
+- **RDP, virtual machines, CI machines** where foreground-window handling is unreliable.
+- **Apps that ignore synthetic (`SendInput`) input** by checking injected flags or raw-input origin.
+- **Timing-sensitive tests** (tap/hold, combo windows, simultaneous keys): `play_key_script` sends raw scan codes at absolute millisecond times.
+- **Picking the right physical keyboard**: `list_devices` returns each slot's hardware ID (model-level, not per-unit).
+
+Send-only by design (no keylogging tools), with an explicit arm step and rate limiting. Windows only. See [`llms.txt`](llms.txt) for a machine-readable summary.
+
 ## これは何のためのツールか
 
 `SendInput()` / UI Automation / PyAutoGUI・Selenium等の座標ベース自動化には、テスト自動化の現場でよく遭遇する構造的な限界があります。本ツールはそれらを、ドライバレベルで合成入力を注入することで回避します。
@@ -63,7 +78,7 @@ flowchart TB
 - ヘルパー(`oib_bridge.exe`)とドライバの間は `docs/PROTOCOL.md` を単一の仕様源とし、`third_party/interception`(LGPL)には一切依存しません。
 - MCPサーバー(Node.js)とヘルパー(C)の間は、1行1JSONオブジェクトの単純なリクエスト/レスポンスプロトコルです。
 
-## できること(v1ツール一覧)
+## できること(ツール一覧)
 
 **送信専用**です。物理入力の内容を読み取る/監視するツールは意図的に含んでいません(詳細は [SECURITY.md](SECURITY.md))。
 
@@ -72,6 +87,8 @@ flowchart TB
 | `enable_input_control` | このセッションで送信系ツールを有効化する(**最初に必ず1回呼ぶ必要がある**) |
 | `disable_input_control` | 送信系ツールを無効化する |
 | `get_driver_status` | ドライバのインストール状況・バージョン・キーボード/マウスのスロット構成を確認する(診断用、armなしで呼べる) |
+| `list_devices` | 全スロットの、物理デバイスの有無とハードウェアIDを一覧する(armなしで呼べる)。注入先の`device`を手探りせずに決められる。IDは**型番レベル**で、同じ型番が複数あると区別できない |
+| `play_key_script` | 生のスキャンコードのイベント列を、**絶対時刻(ms)**で送る。同時打鍵の窓・タップ/ホールドの閾値など、タイミングが境界になる試験向け(要arm) |
 | `press_key` | 1キーをタップ(押して離す)。Ctrl+A等の修飾キー同時押しにも対応 |
 | `key_down` / `key_up` | キーを押しっぱなしにする/離す(複合ジェスチャ用) |
 | `type_text` | 文字列をキーストローク列として送信する(US/JIS/独/仏/露配列は自動判定対応、韓国語字母・台湾注音符号は明示指定) |
@@ -108,7 +125,7 @@ flowchart TB
 
 ### 4. デバイススロットの境界は可変
 
-`\\.\interception00`〜`19` の20スロットのうち、どこまでがキーボードでどこからがマウスかは、ドライバのインストール時設定(`KeyboardSlotCount`)次第で変わります(デフォルトは10/10)。ツール側のデフォルト値(キーボード系は`device=0`、マウス系は`device=10`)は既定構成を前提にしているため、複数デバイス/非既定構成を扱う場合は `get_driver_status` の `keyboardSlotCount`/`mouseSlotCount` を先に確認してください。
+`\\.\interception00`〜`19` の20スロットのうち、どこまでがキーボードでどこからがマウスかは、ドライバのインストール時設定(`KeyboardSlotCount`)次第で変わります(デフォルトは10/10)。ツール側のデフォルト値(キーボード系は`device=0`、マウス系は`device=10`)は既定構成を前提にしているため、複数デバイス/非既定構成を扱う場合は `get_driver_status` の `keyboardSlotCount`/`mouseSlotCount` を先に確認してください。どのスロットにどの物理デバイスがつながっているかは `list_devices` で分かります(内蔵は`ACPI\…`、USBは`HID\…`)。ただし、ハードウェアIDは型番レベルなので、**同じ型番のキーボードが複数あるときは区別できません**。また、スロット番号は再接続・スリープ復帰・再起動で変わります。毎回 `list_devices` を呼び直してください。
 
 ### 5. レート制限がある
 
@@ -126,10 +143,47 @@ flowchart TB
 
 物理キーボード/マウスの入力内容をAIエージェントに渡すツール(`IOCTL_READ`/`interception_receive`相当)は意図的に実装していません。これは「MCP経由でAIがシステム全体のキー入力を盗聴できる」という最も深刻な悪用シナリオを設計上排除するためです。
 
+## 高速・高精度のキー注入が必要なとき
+
+`press_key` は、押下を25ms保持し、各イベントの後に30ms待ちます。このため、「50msの同時打鍵の窓」「200msのタップ/ホールドの閾値」といった**時間が境界になる試験**には向きません。
+
+**`play_key_script`** を使います。ヘルパー内で高分解能タイマーにより絶対時刻で送るので、MCPとのやりとりの遅れが混ざりません。
+
+```json
+{ "device": 3, "events": [
+  { "atMs": 0,   "action": "down", "key": "KeyF" },
+  { "atMs": 30,  "action": "down", "key": "KeyJ" },
+  { "atMs": 120, "action": "up",   "key": "KeyF" },
+  { "atMs": 130, "action": "up",   "key": "KeyJ" }
+] }
+```
+
+- `key`(DOMキー名)の代わりに `makeCode`(生のスキャンコード)と `extended`(E0)も指定できます。F13(0x64)のように、キー名の表に無いキーも送れます。
+- オートリピートを模擬するには、`up` を挟まずに同じキーの `down` を約33ms間隔で繰り返します(最初の `down` の約500ms後から)。
+- 実際に送った時刻(`actualMs`)と最大の遅れ(`maxLatenessMs`)が結果に返ります。実機では、指定との差は0.1ms未満でした(WindowsのスケジューラやOS側の入力パイプラインの遅延は含みません。境界の真上は狙わず、±40ms以上の余裕を取ってください)。
+- 終了時に押したままのキーは、自動で離します(途中で失敗したときも同じ)。
+- 1回に最大500イベント、最大30秒です。レート制限には、イベント数で数えます。
+
+**IOCTLを直接呼ぶ自作ツールについて**: ここまでの機能で足りない場合(別のプロセスからの高頻度の注入など)は、ドライバのIOCTLを直接呼ぶ小さなツールを作ることもできます。次の点に注意してください。
+
+- 制御デバイスは `\\.\interception00`〜`19`(`IOCTL_WRITE` = `CTL_CODE(FILE_DEVICE_UNKNOWN, 0x820, METHOD_BUFFERED, FILE_ANY_ACCESS)`)。構造体は `KEYBOARD_INPUT_DATA`(標準のNT DDK)で、**`#pragma pack` を付けず、自然なアラインメントのまま**にします(packすると `STATUS_BUFFER_TOO_SMALL` になります)。
+- `IOCTL_GET_HARDWARE_ID`(0x880)は `REG_MULTI_SZ` の `WCHAR` を返します。
+- このツールは、**本MCPのarm/レート制限を通りません**。安全装置は自分で用意してください。詳細は [OpenInputBridgeのPROTOCOL.md](https://github.com/Applet-LLC/OpenInputBridge/blob/main/docs/PROTOCOL.md) を参照してください。
+
+## キー入力の試験を組むときの落とし穴
+
+キーボードのフィルタドライバやリマップ系の常駐ソフトを、OpenInputBridge経由で試験するときに、実際に起きた注意点です。
+
+- **フィルタの順序**: レジストリの `UpperFilters`(`{4d36e96b-e325-11ce-bfc1-08002be10318}`)は、**先頭ほどデバイス側**です。`OpenInputBridgeKeyboard` が試験対象より**後ろ**にあると、注入したイベントは試験対象を通りません。順序を替えたら再起動が必要です。
+- **OIBと試験対象のあいだ、および試験対象より上にあるリマップ系の常駐ソフト**(別のフィルタ、PowerToys Keyboard Manager、AutoHotkey など)も、注入を書き換えます。試験の前に止めます。
+- **前面のウィンドウ**に注入されます。試験用の窓が前面にあることを、注入の直前に確かめます。
+- **スロットとデバイスの対応**: `list_devices` でスロットを確かめます。再起動のあとは、番号が変わっていることがあります。
+- 注入が「何も出ない」ときは、まず `get_driver_status` を呼びます。OibCtl(OpenInputBridge 1.03〜)で制御デバイスを隠していると、`control device not found` になります(`OibCtl show` で戻します)。
+
 ## 前提条件
 
 - **Windows専用**(OpenInputBridge自体がWindows専用のため)
-- [OpenInputBridge](https://github.com/Applet-LLC/OpenInputBridge) ドライバがインストール済み・起動していること(`sc.exe query OpenInputBridgeKeyboard` / `OpenInputBridgeMouse` が `RUNNING`)
+- [OpenInputBridge](https://github.com/Applet-LLC/OpenInputBridge) ドライバ(1.03で動作確認。Windows 10 x64 1607以降、Windows 11)がインストール済み・起動していること(`sc.exe query OpenInputBridgeKeyboard` / `OpenInputBridgeMouse` が `RUNNING`)
 - Node.js 18以上
 - ヘルパー実行ファイルのビルドに Visual Studio 2022 (C++ ビルドツール) — 事前ビルド済みバイナリの配布は今後の予定です(下記「既知の制限」参照)
 
@@ -192,6 +246,7 @@ MCPクライアント(例: Claude Code の `.mcp.json`)に登録します。
 | M6 | GitHub Actionsによるビルド検証(push/PRごとにCヘルパー+TypeScript双方をビルド、`oib_bridge.exe`のスモークテスト) | ✅ 完了 |
 | M6b | npmパッケージ公開(`npx openinputbridge-mcp`) | ✅ 完了(Trusted Publishing方式、`v0.1.1`でタグpush→自動公開まで動作確認済み)。ビルド成果物の署名は今後の検討課題 |
 | M7 | クローズドベータ: 複数環境(非既定`KeyboardSlotCount`構成、複数物理キーボードの個別指定送信、他レイアウト等)での動作確認 | 🔲 未着手 |
+| M7b | `list_devices`(スロットごとのハードウェアID)、`play_key_script`(絶対時刻のキー注入)の追加。OpenInputBridge 1.03で確認 | ✅ 完了(v0.2.0) |
 | M8 | MCPサーバーディレクトリへの掲載検討(安定運用の確認後) | 🔲 未着手 |
 
 今後の検証・改善候補(優先度未確定、詳細は [test/REALWORLD_TESTING.md](test/REALWORLD_TESTING.md) の「未実施の検証」参照):

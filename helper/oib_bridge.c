@@ -48,6 +48,8 @@
  * a console app's implicitly-linked default libraries under a plain
  * cl.exe build (no .vcxproj). */
 #pragma comment(lib, "user32.lib")
+/* timeBeginPeriod/timeEndPeriod (used by play_key_script) */
+#pragma comment(lib, "winmm.lib")
 
 /* ---- Protocol constants (docs/PROTOCOL.md) ---- */
 
@@ -72,6 +74,8 @@
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x804, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_OIB_WRITE \
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x820, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_OIB_GET_HARDWARE_ID \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x880, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_OIB_GET_KEYBOARD_SLOT_COUNT \
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x900, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_OIB_GET_DRIVER_IDENTITY \
@@ -238,6 +242,32 @@ static int JsonGetInt(const char *line, const char *field, long *out) {
     return 1;
 }
 
+/* Copies the string value of "field":"VALUE" into out (no escape handling:
+ * the only string field we accept, play_key_script's "script", is made of
+ * digits, ',' and ';'). Returns 1 on success, 0 if absent/too long. */
+static int JsonGetString(const char *line, const char *field, char *out, size_t cap) {
+    char pattern[64];
+    const char *p;
+    const char *end;
+    size_t len;
+    sprintf_s(pattern, sizeof(pattern), "\"%s\"", field);
+    p = strstr(line, pattern);
+    if (!p) return 0;
+    p = strchr(p + strlen(pattern), ':');
+    if (!p) return 0;
+    p++;
+    while (*p == ' ') p++;
+    if (*p != '"') return 0;
+    p++;
+    end = strchr(p, '"');
+    if (!end) return 0;
+    len = (size_t)(end - p);
+    if (len >= cap) return 0;
+    memcpy(out, p, len);
+    out[len] = '\0';
+    return 1;
+}
+
 /* ---- Keyboard/mouse slot boundary ----
  * The 10/10 keyboard/mouse split is only the driver's default; an admin
  * can reconfigure it (KeyboardSlotCount), so it must be queried, not
@@ -305,7 +335,8 @@ static void HandleStatus(long long id) {
     BOOL active;
 
     if (h == NULL) {
-        RespondErr(id, "OpenInputBridge control device not found. Is the driver installed and running?");
+        RespondErr(id, "OpenInputBridge control device not found. Is the driver installed and running? "
+                       "(If the control devices were hidden with OibCtl, run 'OibCtl show' as administrator.)");
         return;
     }
 
@@ -657,6 +688,204 @@ static DWORD WINAPI WatchdogThreadProc(LPVOID unused) {
 }
 #pragma warning(pop)
 
+/* Lists every control-device slot with the hardware ID of the physical
+ * device behind it (IOCTL_GET_HARDWARE_ID). The ID is model-level, not
+ * per-unit (two keyboards of the same model report the same string), so
+ * the slot number remains the only per-unit handle. A slot with no
+ * device attached returns zero bytes (or fails the IOCTL): present=false. */
+static void HandleListDevices(long long id) {
+    HANDLE h0 = GetDeviceHandle(0);
+    int kbCount;
+    int i;
+
+    if (h0 == NULL) {
+        RespondErr(id, "OpenInputBridge control device not found. Is the driver installed and running? "
+                       "(If the control devices were hidden with OibCtl, run 'OibCtl show' as administrator.)");
+        return;
+    }
+    kbCount = EnsureKeyboardSlotCount();
+    if (kbCount < 0) {
+        RespondErr(id, "could not determine keyboard slot count. Is the driver installed and running?");
+        return;
+    }
+
+    EnterCriticalSection(&g_stdoutLock);
+    printf("{\"id\":%lld,\"ok\":true,\"keyboardSlotCount\":%d,\"mouseSlotCount\":%d,\"slots\":[",
+           id, kbCount, OIB_MAX_DEVICE - kbCount);
+    for (i = 0; i < OIB_MAX_DEVICE; i++) {
+        HANDLE h = GetDeviceHandle(i);
+        WCHAR idBuf[512];
+        DWORD bytesReturned = 0;
+        BOOL got = FALSE;
+        int first = 1;
+
+        if (i > 0) putchar(',');
+        printf("{\"slot\":%d,\"kind\":\"%s\"", i, i < kbCount ? "keyboard" : "mouse");
+        if (h == NULL) {
+            printf(",\"present\":false,\"hardwareIds\":[]}");
+            continue;
+        }
+        ZeroMemory(idBuf, sizeof(idBuf));
+        if (DeviceIoControl(h, IOCTL_OIB_GET_HARDWARE_ID, NULL, 0,
+                            idBuf, sizeof(idBuf) - sizeof(WCHAR), &bytesReturned, NULL) && bytesReturned > 0) {
+            got = TRUE;
+        }
+        printf(",\"present\":%s,\"hardwareIds\":[", got ? "true" : "false");
+        if (got) {
+            /* REG_MULTI_SZ of WCHAR: NUL-separated, double-NUL terminated. */
+            WCHAR *p = idBuf;
+            while (*p != L'\0' && (BYTE *)p < (BYTE *)idBuf + sizeof(idBuf) - sizeof(WCHAR)) {
+                char utf8[1024];
+                utf8[0] = '\0';
+                if (WideCharToMultiByte(CP_UTF8, 0, p, -1, utf8, sizeof(utf8), NULL, NULL) > 0) {
+                    if (!first) putchar(',');
+                    putchar('"');
+                    JsonEscapeAndPrint(utf8);
+                    putchar('"');
+                    first = 0;
+                }
+                p += wcslen(p) + 1;
+            }
+        }
+        printf("]}");
+    }
+    printf("]}\n");
+    fflush(stdout);
+    LeaveCriticalSection(&g_stdoutLock);
+}
+
+/* ---- play_key_script: absolute-time keyboard event playback ----
+ * Request: {"id":n,"cmd":"play_key_script","device":N,"script":"at,make,down,ext;at,make,down,ext;..."}
+ * `at` is milliseconds since playback start (non-decreasing). Each event
+ * is written when the QueryPerformanceCounter clock reaches its time
+ * (Sleep for the bulk, spin for the last ~2ms), so timing does not
+ * accumulate per-event drift or depend on Node/JSON round trips. Any key
+ * still held down when playback ends (or fails) is released, so a script
+ * can never leave a key stuck. The actual send times are reported back. */
+#define OIB_MAX_SCRIPT_EVENTS 500
+#define OIB_MAX_SCRIPT_MS     30000
+
+typedef struct _OIB_SCRIPT_EVENT {
+    long   atMs;
+    int    makeCode;
+    int    down;
+    int    extended;
+    double actualMs;
+} OIB_SCRIPT_EVENT;
+
+static OIB_SCRIPT_EVENT g_script[OIB_MAX_SCRIPT_EVENTS];
+
+static int ParseScript(const char *text, int *count, char *err, size_t errCap) {
+    const char *p = text;
+    long prevAt = 0;
+    int n = 0;
+    while (*p) {
+        char *next;
+        long at, make, down, ext;
+        if (n >= OIB_MAX_SCRIPT_EVENTS) { sprintf_s(err, errCap, "too many events (max %d)", OIB_MAX_SCRIPT_EVENTS); return 0; }
+        at = strtol(p, &next, 10);   if (next == p || *next != ',') goto bad; p = next + 1;
+        make = strtol(p, &next, 10); if (next == p || *next != ',') goto bad; p = next + 1;
+        down = strtol(p, &next, 10); if (next == p || *next != ',') goto bad; p = next + 1;
+        ext = strtol(p, &next, 10);  if (next == p) goto bad; p = next;
+        if (*p == ';') p++; else if (*p != '\0') goto bad;
+        if (at < 0 || at > OIB_MAX_SCRIPT_MS || at < prevAt) { sprintf_s(err, errCap, "event %d: time must be 0..%d and non-decreasing", n, OIB_MAX_SCRIPT_MS); return 0; }
+        if (make < 1 || make > 0xFF) { sprintf_s(err, errCap, "event %d: makeCode must be 1..255", n); return 0; }
+        if ((down != 0 && down != 1) || (ext != 0 && ext != 1)) { sprintf_s(err, errCap, "event %d: down/extended must be 0 or 1", n); return 0; }
+        g_script[n].atMs = at; g_script[n].makeCode = (int)make; g_script[n].down = (int)down; g_script[n].extended = (int)ext;
+        g_script[n].actualMs = 0;
+        prevAt = at;
+        n++;
+    }
+    if (n == 0) { sprintf_s(err, errCap, "script has no events"); return 0; }
+    *count = n;
+    return 1;
+bad:
+    sprintf_s(err, errCap, "malformed script near event %d", n);
+    return 0;
+}
+
+static BOOL WriteKeyRaw(HANDLE h, int makeCode, int down, int extended) {
+    OIB_KEYBOARD_INPUT_DATA data;
+    DWORD bytesReturned = 0;
+    ZeroMemory(&data, sizeof(data));
+    data.MakeCode = (USHORT)makeCode;
+    data.Flags = (USHORT)((down ? 0 : OIB_KEY_BREAK) | (extended ? OIB_KEY_E0 : 0));
+    return DeviceIoControl(h, IOCTL_OIB_WRITE, &data, sizeof(data), NULL, 0, &bytesReturned, NULL);
+}
+
+static void HandlePlayKeyScript(long long id, int device, const char *scriptText) {
+    HANDLE h;
+    int kbCount = EnsureKeyboardSlotCount();
+    int count = 0, i, released = 0, failedAt = -1;
+    char err[128];
+    unsigned char held[256][2];
+    LARGE_INTEGER freq, t0, now;
+    double maxLate = 0, totalMs;
+    char *out;
+    size_t cap, used;
+
+    if (kbCount < 0) { RespondErr(id, "could not determine keyboard slot count. Is the driver installed and running?"); return; }
+    if (device < 0 || device >= kbCount) { RespondErr(id, "keyboard device index out of range"); return; }
+    h = GetDeviceHandle(device);
+    if (h == NULL) { RespondErr(id, "keyboard control device not available"); return; }
+    if (!ParseScript(scriptText, &count, err, sizeof(err))) { RespondErr(id, err); return; }
+
+    ZeroMemory(held, sizeof(held));
+    QueryPerformanceFrequency(&freq);
+    timeBeginPeriod(1);
+    QueryPerformanceCounter(&t0);
+
+    for (i = 0; i < count; i++) {
+        double target = (double)g_script[i].atMs;
+        for (;;) {
+            double elapsed;
+            QueryPerformanceCounter(&now);
+            elapsed = (double)(now.QuadPart - t0.QuadPart) * 1000.0 / (double)freq.QuadPart;
+            if (elapsed >= target) { g_script[i].actualMs = elapsed; if (elapsed - target > maxLate) maxLate = elapsed - target; break; }
+            if (target - elapsed > 3.0) Sleep((DWORD)(target - elapsed - 2.0));
+        }
+        if (!WriteKeyRaw(h, g_script[i].makeCode, g_script[i].down, g_script[i].extended)) { failedAt = i; break; }
+        held[g_script[i].makeCode][g_script[i].extended] = (unsigned char)g_script[i].down;
+        /* A long script must not trip the exclusive-mode watchdog: the main
+         * thread is busy here and cannot process the parent's heartbeats.
+         * Playback is bounded (OIB_MAX_SCRIPT_MS), so this cannot mask a dead parent for long. */
+        EnterCriticalSection(&g_exclusiveLock);
+        if (g_exclusiveModeActive) g_lastHeartbeatTick = GetTickCount64();
+        LeaveCriticalSection(&g_exclusiveLock);
+    }
+
+    /* Never leave a key stuck down, whether the script finished or failed. */
+    for (i = 0; i < 256; i++) {
+        int e;
+        for (e = 0; e < 2; e++) {
+            if (held[i][e]) { if (WriteKeyRaw(h, i, 0, e)) released++; }
+        }
+    }
+    timeEndPeriod(1);
+
+    if (failedAt >= 0) {
+        char msg[160];
+        sprintf_s(msg, sizeof(msg), "IOCTL_WRITE (keyboard) failed at event %d; %d held key(s) released", failedAt, released);
+        RespondErr(id, msg);
+        return;
+    }
+
+    totalMs = g_script[count - 1].actualMs;
+    cap = (size_t)count * 16 + 256;
+    out = (char *)malloc(cap);
+    if (out == NULL) { RespondErr(id, "out of memory"); return; }
+    used = (size_t)sprintf_s(out, cap, "\"events\":%d,\"durationMs\":%.1f,\"maxLatenessMs\":%.1f,\"releasedHeldKeys\":%d,\"actualMs\":[",
+                             count, totalMs, maxLate, released);
+    for (i = 0; i < count; i++) {
+        int w = sprintf_s(out + used, cap - used, "%s%.1f", i ? "," : "", g_script[i].actualMs);
+        if (w < 0) break;
+        used += (size_t)w;
+    }
+    if (used + 2 < cap) { out[used++] = ']'; out[used] = '\0'; }
+    RespondOk(id, out);
+    free(out);
+}
+
 /* ---- Command dispatch ---- */
 
 static int LineStartsWithCmd(const char *line, const char *cmd) {
@@ -675,6 +904,16 @@ static void HandleLine(char *line) {
 
     if (LineStartsWithCmd(line, "status")) {
         HandleStatus(id);
+    } else if (LineStartsWithCmd(line, "list_devices")) {
+        HandleListDevices(id);
+    } else if (LineStartsWithCmd(line, "play_key_script")) {
+        static char scriptText[OIB_MAX_SCRIPT_EVENTS * 16 + 16];
+        JsonGetInt(line, "device", &device);
+        if (!JsonGetString(line, "script", scriptText, sizeof(scriptText))) {
+            RespondErr(id, "missing or oversized \"script\" field");
+        } else {
+            HandlePlayKeyScript(id, (int)device, scriptText);
+        }
     } else if (LineStartsWithCmd(line, "get_active_keyboard_layout")) {
         HandleGetActiveKeyboardLayout(id);
     } else if (LineStartsWithCmd(line, "write_key")) {
@@ -712,7 +951,7 @@ static void HandleLine(char *line) {
 }
 
 int main(void) {
-    char line[4096];
+    char line[16384];
     HANDLE watchdogThread;
 
     /* Unbuffered-ish line I/O: parent process reads/writes line by line.
