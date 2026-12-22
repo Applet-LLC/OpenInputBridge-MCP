@@ -16,6 +16,7 @@
 | `realworld_mouse_test.mjs` / `realworld_mouse_absolute_test.mjs` | 相対/絶対マウス移動の検証 |
 | `realworld_mouse_calibration.mjs` | 絶対座標(`absolute:true`)の正規化値→実ピクセル位置の対応関係を調べるキャリブレーション用(検証6で使用、解明・対応済み) |
 | `realworld_mouse_virtualdesktop_test.mjs` | `virtualDesktop:true`(`MOUSE_VIRTUAL_DESKTOP`フラグ)を使った仮想デスクトップ全体への絶対移動を検証 |
+| `realworld_timed_script_test.mjs` | `list_devices`と`play_key_script`(v0.2.0)の検証。送るキーは害のないF13(0x64)のみ。`node test/realworld_timed_script_test.mjs [device]` |
 | `realworld_wheel_scroll_once.mjs` | カーソル位置合わせと`mouse_wheel`送信を1プロセス内で連続実行(スクロール位置検証用) |
 | `realworld_mouse_move_once.mjs` / `realworld_mouse_click_once.mjs` / `realworld_key_once.mjs` | CLI引数で1回分の`mouse_move`/`mouse_click`/`press_key`を送る単発実行ツール。外部(PowerShell)のカーソル位置・UI状態確認と1手ずつ交互に実行するために使用 |
 | `realworld_mouse_relative_sequence.mjs` | 複数回の相対移動を1プロセス・1接続内で連続実行(モニタ境界越えの検証用。単発実行ツールを繰り返す方式だと不規則な挙動が出たため、この方式に変更した) |
@@ -212,8 +213,26 @@ File Explorer(`C:\Windows\System32\drivers`フォルダ、28項目・`ScrollPatt
 
 今後、該当言語のキーボード実機を用意できた際に、JIS配列で行ったのと同じ手順(`realworld_jis_layout_test.mjs`のような体系的な入力→実際の着弾文字確認)で検証することを推奨する。
 
+## `list_devices` / `play_key_script` の実機検証(v0.2.0、成功)
+
+**環境**: OpenInputBridge 1.03(`keyboardSlotCount=10`既定)、Windows 11。キーボード4台(内蔵の`ACPI\LEN0071`、同型番USB 2台`HID\VID_04F2&PID_0400`、別型番USB 1台)とマウス4台が接続された状態。検証用スクリプトは`realworld_timed_script_test.mjs`で、送るキーは害のないF13(スキャンコード0x64)のみです。
+
+### `list_devices`
+
+- 20スロットすべてについて、`present`とハードウェアIDが返った(接続中: キーボード0・3・4・5、マウス10〜13)。空きスロットは`present:false`・`hardwareIds:[]`。
+- **同型番の2台(スロット3・4)は、ハードウェアIDが完全に同一**で、IDでは区別できない。ドライバの仕様(`IOCTL_GET_HARDWARE_ID`は型番レベル)どおりで、ツールの説明にも明記した。
+- armなしで呼べること、入力を送らないことを確認した。
+
+### `play_key_script`
+
+- **時刻の精度**: 100イベント・7ms刻み(down/upを交互)の実行を5回。指定との差(ヘルパーがIOCTLを書いた時刻)は、多くの実行で最大0.1ms程度、まれに1.3msや2.5msの遅れがあった。**指定より早く送ることはなかった**。OS側の入力パイプラインの遅延は含まない。境界の真上は狙わず、±40ms以上の余裕を取ること(READMEにも明記)。
+- **押したままの自動解放**: 最後が`down`で終わるスクリプトで、終了時に`releasedHeldKeys:1`、キーが離されることを確認した。
+- **入力の検証**: 時刻が逆戻りするスクリプト、`key`と`makeCode`の併用、マウススロット(15)の指定は、いずれも何も送らずにエラーになった。arm前の呼び出しも拒否された。
+- **確認していないこと**: 排他モード中の長いスクリプト(ハートビートの更新は実装したが、実機では未確認)、500イベント・30秒の上限いっぱいの実行、F13以外のキー(E0付きを含む)を実際に対象アプリで観測すること。
+
 ## 未実施の検証
 
+- 排他モード中の長い`play_key_script`(ウォッチドッグが誤って働かないか)
 - キーボード/マウスのスロット数が既定値(10/10)以外に設定された環境での動作
 - 複数の物理キーボード(今回`identify2`で3台の区別を確認済み)を、`device`パラメータで個別に指定して送信する動作
 - 独/仏/露/韓国語字母/台湾注音符号レイアウトの実機検証(現状は標準仕様ベースの未検証実装、上記セクション参照)
