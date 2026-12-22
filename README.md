@@ -187,7 +187,7 @@ flowchart TB
 [Glamaの掲載ページ](https://glama.ai/mcp/servers/Applet-LLC/OpenInputBridge-MCP)で、次のことができます。
 
 - ツールの一覧と、品質スコアを見る
-- [MCP Inspector](https://glama.ai/mcp/inspector)で、サーバーをオンラインで試す(ただし、このサーバーはWindowsのドライバ(OpenInputBridge)を必要とするので、ドライバの入っていない環境では、`get_driver_status`が「見つからない」と返します)
+- [MCP Inspector](https://glama.ai/mcp/inspector)で、サーバーを試す。ただし、このサーバーはWindows専用で、OpenInputBridgeのドライバが必要です。Glama側のオンライン実行環境では、入力の送信は動かない可能性が高いので、ツールの一覧や説明を見る用途にとどめ、実際の動作は、ドライバを入れたWindowsで確かめてください
 
 ## 前提条件
 
