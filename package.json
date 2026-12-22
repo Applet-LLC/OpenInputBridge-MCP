@@ -1,6 +1,6 @@
 {
   "name": "openinputbridge-mcp",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "MCP server for Windows kernel-level keyboard/mouse input injection (OpenInputBridge, Interception-compatible). SendInput()/UIPI alternative for GUI testing and key-remapper / filter-driver testing, with timed key scripts and per-slot hardware IDs.",
   "license": "MIT",
   "author": "Applet-LLC",
